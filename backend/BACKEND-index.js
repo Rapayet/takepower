@@ -654,7 +654,8 @@ app.post('/api/energy/products', productLimiter, async (req, res) => {
   const parsedMJ = parseFloat(mj);
 
   if (!cleanNombre || cleanNombre.length < 3) return res.status(400).json({ error: 'Nombre debe tener al menos 3 caracteres' });
-  const validCategorias = ['alimentos', 'artesanias', 'servicios', 'energia', 'transporte', 'vivienda'];
+  // PARCHE-E-2026-11: las mismas categorias que ofrece la calculadora de /energystandard/ (antes la lista era otra y casi todas daban 'Categoria invalida')
+  const validCategorias = ['cultivo', 'alimentos', 'ropa', 'artesanias', 'materiales', 'hogar', 'vehiculos', 'electronicos', 'servicios'];
   if (!validCategorias.includes(cleanCategoria)) return res.status(400).json({ error: 'Categoría inválida' });
   if (!parsedMJ || parsedMJ <= 0 || parsedMJ > 100000) return res.status(400).json({ error: 'Energía (MJ) debe ser positiva y razonable' });
   if (!cleanDescripcion || cleanDescripcion.length < 10) return res.status(400).json({ error: 'Descripción debe tener al menos 10 caracteres' });
@@ -688,8 +689,9 @@ app.post('/api/energy/vote', voteLimiter, (req, res) => {
       const votes = db.prepare(`SELECT COALESCE(SUM(CASE WHEN vote = 1 THEN 1 ELSE 0 END), 0) as up, COALESCE(SUM(CASE WHEN vote = -1 THEN 1 ELSE 0 END), 0) as down FROM energy_votes WHERE product_id = ?`).get(numericId);
       const totalVotes = votes.up + votes.down;
       const negativePercent = totalVotes > 0 ? (votes.down / totalVotes) * 100 : 0;
-      const canBeEliminated = categoria === 'alimentos' || categoria === 'artesanias';
-      if (canBeEliminated && totalVotes >= 21 && negativePercent >= 77) {
+      // PARCHE-E-2026-11: regla de Rafa: CUALQUIER producto de la comunidad se elimina con >=21 votos y >=77 % negativos (para que no se acumulen
+      // productos con precios errados o duplicados). Ya no depende de la categoria que manda el navegador (se podia falsear).
+      if (totalVotes >= 21 && negativePercent >= 77) {
         db.prepare('UPDATE energy_products SET is_active = 0 WHERE id = ?').run(numericId);
         return res.json({ success: true, eliminated: true, votes_up: votes.up, votes_down: votes.down, message: 'Producto eliminado por la comunidad' });
       }
