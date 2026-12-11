@@ -18,6 +18,15 @@
 //   - sin movimientos y 7 dias desde el ultimo bloque  ->  bloque "latido" (sin movimientos, con el saldo)
 //   - la primera vez  ->  bloque "inicio" (sin movimientos, con el saldo de ese momento)
 //
+// Salidas DECLARADAS por el operador (r5): si phoenixd hizo un pago on-chain pero no guardo su registro (paso el 9-dic-2026: la tx salio
+// y se confirmo, pero phoenixd nunca la listo), el operador la declara en DECLARED_FILE, una por linea:
+//     <txid> <hora ISO con ms y Z> <sats totales, comision incluida> <comision en sats> <nota...>
+// Se publica como una salida mas (tipo segun permitidos.txt, sats = -total, comision_msat = comision*1000, tx = txid) y su txid aparece en
+// estado.json -> "declarados", para que se sepa que viene de la palabra del operador y no del registro de phoenixd (se puede comprobar en la cadena).
+// Reglas: el txid tiene que estar en permitidos.txt; si phoenixd ya lista esa tx, gana phoenixd y la declaracion se ignora; una linea
+// invalida se ignora con una alerta. Una vez sellada, la linea NO se borra nunca (si se borra, sale la alerta de movimiento que falta).
+// Una declaracion con el monto equivocado no se esconde: la comprobacion de cuentas la delata.
+//
 // Uso:  node fondo-ledger.js             (genera lo que toque)
 //       node fondo-ledger.js --dry       (calcula y cuenta, no escribe nada)
 //       node fondo-ledger.js --verificar (solo comprueba la cadena de LEDGER_DIR; no usa phoenixd ni la base)
@@ -34,6 +43,7 @@ const PHX_URL = (E.PHOENIX_URL || 'http://127.0.0.1:9740').replace(/\/+$/, '');
 const PHX_CONF = E.PHOENIX_CONF || '/root/.phoenix/phoenix.conf';
 const OUT_DIR = E.LEDGER_DIR || '/opt/fondo/frontend/ledger';
 const ALLOW_FILE = E.ALLOW_FILE || '/opt/fondo/vigilante/permitidos.txt';
+const DECLARED_FILE = E.DECLARED_FILE || '/opt/fondo/ledger/declarados.txt';     // fuera de la carpeta web
 const SQLITE_MODULE = TEST && E.LEDGER_SQLITE_MODULE ? E.LEDGER_SQLITE_MODULE : null;
 const LOCK_FILE = TEST && E.LEDGER_LOCK ? E.LEDGER_LOCK : '/run/fondo-ledger.lock';   // fuera de la carpeta web
 const HTTP_TIMEOUT_MS = TEST && E.LEDGER_HTTP_TIMEOUT_MS ? parseInt(E.LEDGER_HTTP_TIMEOUT_MS, 10) : 15000;
@@ -106,6 +116,48 @@ function readAllow() {
     m.set(key, /^retiro\b/i.test(note) ? 'retiro' : 'gasto');
   }
   return m;
+}
+
+// declarados.txt (ver arriba). Devuelve { list: [{ tx, t, total, fee }], bad: [numeros de linea invalidos] }. No mira phoenixd ni permitidos.
+function parseDeclared(txt, now) {
+  const list = [], bad = [], seen = new Set();
+  txt.split('\n').forEach((line, i) => {
+    const s = line.trim();
+    if (!s || s.startsWith('#')) return;
+    const p = s.split(/\s+/);
+    const tx = (p[0] || '').toLowerCase();
+    const t = Date.parse(p[1] || '');
+    const total = /^[0-9]{1,15}$/.test(p[2] || '') ? parseInt(p[2], 10) : NaN;
+    const fee = /^[0-9]{1,15}$/.test(p[3] || '') ? parseInt(p[3], 10) : NaN;
+    const ok = isHex64(tx) && !seen.has(tx) && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(p[1] || '') && Number.isFinite(t) && iso(t) === p[1] && t > 0 && t <= now
+      && Number.isSafeInteger(total) && total > 0 && Number.isSafeInteger(fee) && fee < total;
+    if (!ok) { bad.push(i + 1); return; }
+    seen.add(tx);
+    list.push({ tx, t, total, fee });
+  });
+  return { list, bad };
+}
+function readDeclared(now) {
+  let txt = '';
+  try { txt = fs.readFileSync(DECLARED_FILE, 'utf8'); } catch (e) { if (e.code === 'ENOENT') return { list: [], bad: [] }; throw e; }
+  return parseDeclared(txt, now);
+}
+// Suma las salidas declaradas a los movimientos de phoenixd. Devuelve { movements, usados: [txid], alertas: [texto] }.
+function addDeclared(movements, outgoing, declared, allow) {
+  const alertas = [];
+  if (declared.bad.length) alertas.push('declarados.txt: linea(s) ' + declared.bad.join(', ') + ' invalida(s), se ignoran');
+  const keys = new Set(movements.map((m) => m.key));
+  const phxTx = new Set();
+  for (const p of outgoing) { const t = String(p.txId || '').toLowerCase(); if (isHex64(t)) phxTx.add(t); }
+  const out = movements.slice(), usados = [];
+  for (const d of declared.list) {
+    if (keys.has('tx:' + d.tx) || phxTx.has(d.tx)) continue;          // phoenixd ya la conoce: gana phoenixd
+    if (!allow.has(d.tx)) { alertas.push('declarados.txt: la tx ' + d.tx.slice(0, 16) + '... no esta en permitidos.txt, se ignora'); continue; }
+    out.push({ key: 'tx:' + d.tx, t: d.t, salida: true, tipo: allow.get(d.tx), sats: -d.total, fees_msat: d.fee * 1000, hash_pago: null, tx: d.tx, ref: null, declarado: true });
+    usados.push(d.tx);
+  }
+  out.sort((a, b) => a.t - b.t || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+  return { movements: out, usados: usados.sort(), alertas, lista: declared.list };
 }
 
 // ---------------------------------------------------------------- de las listas de phoenixd a movimientos
@@ -346,12 +398,22 @@ async function generate(DRY, ONLY_VERIFY) {
 
   const claims = readClaims();
   const allow = readAllow();
-  const movements = normalize(incoming, outgoing, claims, allow);
+  const dec = addDeclared(normalize(incoming, outgoing, claims, allow), outgoing, readDeclared(now), allow);
+  const movements = dec.movements;
 
   const sealed = new Set();
   for (const b of chain.blocks) for (const m of b.data.movimientos) sealed.add(keyOfPublished(m));
   const current = new Set(movements.map((m) => m.key));
-  const alertas = [];
+  // estado.json -> "declarados": las salidas que hoy salen de una declaracion, y las ya selladas con los datos EXACTOS de una declaracion
+  // (aunque phoenixd la liste despues), para que no se pierda de donde vinieron
+  const selladoDe = new Map();
+  for (const b of chain.blocks) for (const m of b.data.movimientos) if (m.tx) selladoDe.set(m.tx, m);
+  const declarados = dec.lista.filter((d) => {
+    if (dec.usados.includes(d.tx)) return true;
+    const m = selladoDe.get(d.tx);
+    return !!m && m.hora === iso(d.t) && m.sats === -d.total && m.comision_msat === d.fee * 1000;
+  }).map((d) => d.tx).sort();
+  const alertas = dec.alertas.slice();
   const faltan = [...sealed].filter((k) => !current.has(k)).length;
   if (faltan) alertas.push('hay ' + faltan + ' movimiento(s) ya sellado(s) que phoenixd ya no lista');
   const open = movements.filter((m) => !sealed.has(m.key));
@@ -400,7 +462,7 @@ async function generate(DRY, ONLY_VERIFY) {
 
   const counts = {};
   for (const m of open) counts[m.tipo] = (counts[m.tipo] || 0) + 1;
-  log('phoenixd: ' + incoming.length + ' entradas y ' + outgoing.length + ' salidas leidas; movimientos nuevos: ' + open.length + ' (' + (Object.keys(counts).sort().map((k) => k + '=' + counts[k]).join(' ') || 'ninguno') + '); saldo ' + bal.balanceSat + ' sats');
+  log('phoenixd: ' + incoming.length + ' entradas y ' + outgoing.length + ' salidas leidas; movimientos nuevos: ' + open.length + ' (' + (Object.keys(counts).sort().map((k) => k + '=' + counts[k]).join(' ') || 'ninguno') + '); saldo ' + bal.balanceSat + ' sats' + (dec.usados.length ? '; salidas declaradas en uso: ' + dec.usados.length : ''));
   log('bloques por crear: ' + (plan.map((p) => p.motivo).join(', ') || 'ninguno') + '; quedan abiertos: ' + rest.length);
   if (DRY) { log('simulacro: no se escribio nada; ' + (alertas.length ? 'alertas: ' + alertas.length + ' -> ' + alertas.join(' | ') : 'sin alertas')); return; }
 
@@ -414,6 +476,7 @@ async function generate(DRY, ONLY_VERIFY) {
     formato: FORMAT, nodo: nodeId, actualizado_en: iso(now), reglas: RULES,
     bloques: all.length, ultimo_bloque: last ? { bloque: last.num, sha256: last.sha, cerrado_en: last.data.cerrado_en, motivo: last.data.motivo } : null,
     movimientos_sellados: n - 1, saldo_sat: bal.balanceSat, credito_comisiones_sat: bal.feeCreditSat,
+    declarados,
     abierto: rest.map((m) => { const o = { hora: iso(m.t), tipo: m.tipo, sats: m.sats, comision_msat: m.fees_msat, hash_pago: m.hash_pago }; if (m.tx) o.tx = m.tx; if (m.ref) o.ref = m.ref; return o; }),
     alertas,
   };
@@ -424,5 +487,5 @@ async function generate(DRY, ONLY_VERIFY) {
 if (require.main === module) {
   main().catch((e) => { console.error(iso(nowMs()) + ' ERROR: ' + (e && e.message || e)); process.exit(1); });
 } else {
-  module.exports = { planBlocks, normalize, serializeBlock, loadChain, keyOfPublished, RULES };
+  module.exports = { planBlocks, normalize, parseDeclared, addDeclared, serializeBlock, loadChain, keyOfPublished, RULES };
 }

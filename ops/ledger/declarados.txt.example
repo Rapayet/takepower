@@ -1,0 +1,6 @@
+# /opt/fondo/ledger/declarados.txt  (root, permisos 600; fuera de la carpeta web). Lo leen fondo-ledger.js (r5), el vigilante (v1.2) y njalla-pay (v3).
+# Salidas que phoenixd hizo pero NO registro, declaradas por el operador. Una por linea:
+#   <txid> <hora ISO con ms y Z> <sats totales, comision incluida> <comision en sats> <nota, no se publica>
+# El txid tiene que estar tambien en permitidos.txt. Una linea ya sellada en un bloque NO se borra nunca.
+# Ejemplo real (9-dic-2026, pago a Njalla que phoenixd no registro):
+1582e0e2c7589bd3f16e005162a0e9ade360f5c23b8972c260cb55b016593609 2026-12-09T14:37:23.687Z 36644 424 njalla servidor 15 EUR, 36220 + 424 de comision (phoenixd no registro el pago)

@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// njalla-pay v2 (2026-11-20) - mantiene con saldo la billetera de Njalla para que el servidor se renueve solo.
+// njalla-pay v3 (2026-12-11) - mantiene con saldo la billetera de Njalla para que el servidor se renueve solo.
 // Una corrida al dia (temporizador). Si el saldo de Njalla es >= NJ_MIN_EUR no hace nada. Si es menor, pide a Njalla un cobro de
 // NJ_PAY_EUR en bitcoin y lo paga desde phoenixd, con estas protecciones:
 //   - el token de Njalla vive en /etc/njalla-pay.env (solo root) y DEBE estar limitado en Njalla a get-balance y add-payment y a la IP del servidor;
@@ -10,6 +10,10 @@
 //   - antes de pagar abre una ventana del vigilante acotada al monto; despues anota el txid en permitidos.txt como "gasto njalla" (el libro lo
 //     publica como gasto) y cierra la ventana;
 //   - phoenix-cli se llama sin shell; avisa por ntfy (el tema del vigilante) de cada pago y de cada problema.
+//   - v3: despues de pagar comprueba (hasta 4 min) que mempool.space ve la tx y que phoenixd guardo el pago. El 9-dic-2026 ninguna de las
+//     dos cosas paso: phoenixd no publico la tx (salio al reiniciarlo, 27 h despues) y nunca la registro (el vigilante no la vio y el libro
+//     marco una diferencia). Si algo falla avisa por ntfy con que hacer, y lo vuelve a mirar en cada corrida diaria hasta que este bien
+//     (un pago que phoenixd no registro queda bien cuando se declara en declarados.txt del libro).
 // Uso: njalla-pay.js            corrida normal
 //      njalla-pay.js --dry      todo menos pedir el cobro y pagar (no escribe nada)
 //      njalla-pay.js --probar-token   comprueba que el token lee el saldo y que NO puede hacer otra cosa (list-domains debe fallar)
@@ -29,6 +33,8 @@ const WINDOW_FILE = E.NJ_WINDOW || '/opt/fondo/vigilante/ventana.txt';
 const VIG_ENV = E.NJ_VIG_ENV || '/etc/vigilante.env';
 const STATE_DIR = E.NJ_STATE_DIR || '/var/lib/njalla-pay';
 const STATE = path.join(STATE_DIR, 'estado.json');
+const DECLARED_FILE = E.NJ_DECLARED || '/opt/fondo/ledger/declarados.txt';
+const VERIF_INTENTOS = 12, VERIF_PAUSA_MS = 20000;
 const TOKEN = E.NJALLA_API_TOKEN || '';
 const MIN_EUR = 20, PAY_EUR = 15;
 const MAX_SATS = 40000, TOL = 0.15, MIN_DIAS = 7, FEE_MARGIN = 6000, WIN_MIN = 20;
@@ -172,6 +178,57 @@ async function mempoolJson(p) {
   return JSON.parse((await r.text()).slice(0, 100000));
 }
 
+// ---------------------------------------------------------------- comprobacion despues de pagar (v3)
+// mempool.space: 'confirmada' | 'en_mempool' | 'no_esta' | 'sin_respuesta', y la comision si la ve
+async function mempoolTx(txid) {
+  try {
+    const r = await fetch(MEMPOOL + '/api/tx/' + txid, { redirect: 'error', signal: AbortSignal.timeout(HTTP_TIMEOUT_MS) });
+    const txt = (await r.text()).slice(0, 1000000);
+    if (r.status === 404) return { estado: 'no_esta', fee: null };
+    if (r.status !== 200) return { estado: 'sin_respuesta', fee: null };
+    const d = JSON.parse(txt);
+    if (!d || d.txid !== txid) return { estado: 'sin_respuesta', fee: null };
+    return { estado: d.status && d.status.confirmed === true ? 'confirmada' : 'en_mempool', fee: Number.isSafeInteger(d.fee) && d.fee >= 0 ? d.fee : null };
+  } catch (e) { return { estado: 'sin_respuesta', fee: null }; }
+}
+function declarada(txid) {
+  try { return fs.readFileSync(DECLARED_FILE, 'utf8').split('\n').some((l) => l.trim().toLowerCase().split(/\s+/)[0] === txid); } catch (e) { return false; }
+}
+async function comprobarPago(pw, txid, desdeMs) {
+  const mp = await mempoolTx(txid);
+  let phx = null;
+  try { phx = (await outgoingSince(pw, desdeMs - 3600000)).some((p) => typeof p.txId === 'string' && p.txId.toLowerCase() === txid); } catch (e) { phx = null; }
+  const dec = declarada(txid);
+  const ok = (mp.estado === 'confirmada' || mp.estado === 'en_mempool') && (phx === true || dec);
+  return { ok, mempool: mp.estado, fee_sat: mp.fee, phoenixd: phx, declarada: dec };
+}
+// v.ok falso: que avisar
+function problemas(v, txid, sats, linea) {
+  const t = [];
+  if (v.mempool === 'no_esta') t.push('mempool.space NO ve la tx ' + txid + ': phoenixd puede no haberla publicado (paso el 9-dic). Prueba systemctl restart phoenixd (al arrancar la vuelve a publicar) y mira de nuevo.');
+  else if (v.mempool === 'sin_respuesta') t.push('no pude preguntar a mempool.space por la tx ' + txid + '.');
+  if (v.phoenixd === false && !v.declarada) t.push('phoenixd NO registro el pago: el vigilante no lo cuenta y el libro va a marcar una diferencia contable' + (v.fee_sat !== null ? ' de -' + (sats + v.fee_sat) + ' sats' : '') + '. Hay que declararlo en ' + DECLARED_FILE + (linea ? ' (la linea sugerida esta en journalctl -u njalla-pay)' : ' cuando mempool.space vea la tx (para saber la comision)') + '.');
+  else if (v.phoenixd === null) t.push('no pude leer la lista de pagos de phoenixd.');
+  return t.join(' ');
+}
+function lineaDeclaracion(txid, horaMs, sats, v) {
+  return v.fee_sat === null ? null : txid + ' ' + iso(horaMs) + ' ' + (sats + v.fee_sat) + ' ' + v.fee_sat + ' njalla servidor ' + PAY_EUR + ' EUR (phoenixd no registro el pago)';
+}
+// en cada corrida: si el ultimo pago aun no quedo comprobado, mirarlo otra vez
+async function revisarUltimo(st) {
+  if (!st || typeof st.ultimo_txid !== 'string' || !/^[0-9a-f]{64}$/.test(st.ultimo_txid) || (st.verificacion && st.verificacion.ok)) return;
+  let pw = null; try { pw = readConf(PHX_CONF)['http-password-limited-access'] || null; } catch (e) {}
+  if (!pw) { log('no puedo revisar el ultimo pago: falta la clave limitada de phoenixd'); return; }
+  const desdeMs = typeof st.ultimo_pago_ms === 'number' ? st.ultimo_pago_ms : nowMs() - 30 * 86400000;
+  const sats = Number.isSafeInteger(st.ultimo_sats) ? st.ultimo_sats : 0;
+  const v = await comprobarPago(pw, st.ultimo_txid, desdeMs);
+  log('revision del ultimo pago (tx ' + st.ultimo_txid.slice(0, 16) + '...): mempool ' + v.mempool + ', phoenixd ' + (v.phoenixd === null ? '?' : v.phoenixd ? 'lo tiene' : 'NO lo tiene') + (v.declarada ? ', declarado en el libro' : '') + (v.ok ? ' -> bien' : ''));
+  const linea = v.ok ? null : lineaDeclaracion(st.ultimo_txid, typeof st.ultimo_hora_ms === 'number' ? st.ultimo_hora_ms : desdeMs, sats, v);
+  if (linea && v.phoenixd === false && !v.declarada) log('linea sugerida para ' + DECLARED_FILE + ':\n' + linea);
+  if (!v.ok) await notify('alta', 'el ultimo pago sigue sin comprobar', problemas(v, st.ultimo_txid, sats, linea));
+  if (!DRY) writeState(Object.assign({}, st, { verificacion: Object.assign({ en: iso(nowMs()) }, v) }));
+}
+
 async function main() {
   if (!/^[A-Za-z0-9._-]{20,200}$/.test(TOKEN)) throw new Error('falta el token de Njalla (NJALLA_API_TOKEN en /etc/njalla-pay.env) o tiene forma rara');
   if (PROBAR) {
@@ -183,6 +240,7 @@ async function main() {
     return 4;
   }
   const now = nowMs();
+  await revisarUltimo(readState());                // solo lee y avisa; no paga nada
   if (fs.existsSync(HALT_FILE)) { log('existe ' + HALT_FILE + ' (el Baul esta frenado): no pago nada'); return 0; }
   const nj = eurBalance(await njalla('get-balance'));
   log('saldo en Njalla: ' + nj + ' EUR (umbral ' + MIN_EUR + ')');
@@ -248,11 +306,28 @@ async function main() {
     await notify('alta', 'pague pero no tengo el txid', 'Se mandaron ' + sats + ' sats a Njalla pero no pude leer el txid. Antes de que cierre la ventana (' + WIN_MIN + ' min) anotalo con vigilante-permitir <txid> gasto njalla; si no, el vigilante va a frenar.');
     return 3;
   }
+  const horaPago = nowMs();
   appendAllow(txid, 'gasto njalla servidor ' + PAY_EUR + ' EUR' + (pay.id ? ' id ' + limpio(pay.id).replace(/\s/g, '') : ''));
   try { fs.unlinkSync(WINDOW_FILE); } catch (e) {}
-  const nuevo = { ultimo_pago_ms: now, ultimo_pago: desde, ultimo_txid: txid, ultimo_sats: sats, ultimo_eur: PAY_EUR, njalla_saldo_antes: nj };
+  const nuevo = { ultimo_pago_ms: now, ultimo_pago: desde, ultimo_hora_ms: horaPago, ultimo_txid: txid, ultimo_sats: sats, ultimo_eur: PAY_EUR, njalla_saldo_antes: nj };
   writeState(nuevo);
-  await notify('default', 'pago hecho', PAY_EUR + ' EUR = ' + sats + ' sats a Njalla (tx ' + txid + ', ' + fee + ' sat/vB). Saldo de Njalla antes: ' + nj + ' EUR; se acredita con 1 confirmacion.');
+  log('pagado ' + sats + ' sats, tx ' + txid + '; compruebo que salio y que phoenixd lo registro');
+
+  let v = null;
+  for (let i = 0; i < VERIF_INTENTOS; i++) {
+    if (i && !TEST) await new Promise((r) => setTimeout(r, VERIF_PAUSA_MS));
+    v = await comprobarPago(pw, txid, now);
+    if (v.ok && v.fee_sat !== null) break;
+  }
+  writeState(Object.assign({}, nuevo, { verificacion: Object.assign({ en: iso(nowMs()) }, v) }));
+  log('comprobacion: mempool ' + v.mempool + (v.fee_sat !== null ? ' (comision ' + v.fee_sat + ' sats)' : '') + ', phoenixd ' + (v.phoenixd === null ? '?' : v.phoenixd ? 'lo tiene' : 'NO lo tiene'));
+  if (!v.ok) {
+    const linea = lineaDeclaracion(txid, horaPago, sats, v);
+    if (linea && v.phoenixd === false && !v.declarada) log('linea sugerida para ' + DECLARED_FILE + ':\n' + linea);
+    await notify('alta', 'pague pero algo no cuadra', PAY_EUR + ' EUR = ' + sats + ' sats a Njalla. ' + problemas(v, txid, sats, linea));
+    return 3;
+  }
+  await notify('default', 'pago hecho', PAY_EUR + ' EUR = ' + sats + ' sats a Njalla (tx ' + txid + ', ' + fee + ' sat/vB' + (v.fee_sat !== null ? ', comision ' + v.fee_sat + ' sats' : '') + '). mempool.space la ve y phoenixd la registro. Saldo de Njalla antes: ' + nj + ' EUR; se acredita con 1 confirmacion.');
   log('LISTO: pagado ' + sats + ' sats, tx ' + txid);
   return 0;
 }
@@ -260,5 +335,5 @@ async function main() {
 if (require.main === module) {
   main().then((c) => process.exit(c || 0), async (e) => { await notify('alta', 'error', limpio(e.message)); process.exit(1); });
 } else {
-  module.exports = { addrOk, btcToSats, outflow24 };
+  module.exports = { addrOk, btcToSats, outflow24, comprobarPago, problemas, lineaDeclaracion };
 }

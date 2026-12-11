@@ -1,7 +1,10 @@
 #!/usr/bin/env node
 'use strict';
-// vigilante.js (v1.1) - vigilante INDEPENDIENTE del backend del Baul. Corre cada minuto (systemd timer) como proceso aparte.
+// vigilante.js (v1.2) - vigilante INDEPENDIENTE del backend del Baul. Corre cada minuto (systemd timer) como proceso aparte.
 // v1.1: el titulo del aviso va en ASCII plano (ntfy solo decodifica RFC 2047, no %20: con encodeURIComponent se veria "FRENO%20DEL%20BAUL").
+// v1.2: comprueba tambien el SALDO del nodo. Si baja mas de lo que explican los pagos que phoenixd lista (y las salidas declaradas en el
+//       libro), durante 3 corridas seguidas y por al menos BALANCE_TRIP_SATS -> FRENO. El 9-dic-2026 phoenixd hizo un pago on-chain
+//       que nunca registro: el saldo bajo 36644 sats y el vigilante no lo vio, porque solo miraba la lista de pagos.
 //
 // Que vigila (todo contra el registro PROPIO de phoenixd, que el backend no puede falsear, y la base del backend en SOLO LECTURA):
 //   1. Toda salida de dinero de phoenixd (pagada o en curso) debe estar explicada: ser un reclamo registrado en la base, estar en la lista de
@@ -9,7 +12,8 @@
 //      Si no -> FRENO: crea el archivo HALT, detiene el backend y phoenixd, y avisa.
 //   2. Una salida que phoenixd marca pagada pero la base marca 'failed' (el escenario de doble pago) -> FRENO.
 //   3. Tope de salidas en 24 h (MAX_OUTFLOW_24H_SATS): si se supera, aunque cada pago este "explicado" -> FRENO.
-//   4. Reclamos 'pending' de mas de PENDING_ALERT_MIN minutos, nodeId distinto del configurado, phoenixd o la base inaccesibles -> AVISO.
+//   4. Saldo (v1.2): saldo + credito de comisiones de phoenixd contra el ultimo saldo que cuadro mas los pagos nuevos.
+//   5. Reclamos 'pending' de mas de PENDING_ALERT_MIN minutos, nodeId distinto del configurado, phoenixd o la base inaccesibles -> AVISO.
 // Usa SOLO la clave limitada de phoenixd (no puede pagar). Nunca imprime claves. Aviso opcional por ntfy (NOTIFY_URL) y latido (HEARTBEAT_URL).
 const fs = require('fs');
 const path = require('path');
@@ -32,6 +36,12 @@ const HEARTBEAT_URL = E.HEARTBEAT_URL || '';
 const WATCH_HOURS = 26;                                  // ventana de lectura del registro de phoenixd
 const REPEAT_ALERT_MS = 6 * 3600000;                     // un mismo aviso no se repite antes de 6 h
 const UNREACHABLE_ALERT_AFTER = 3;                       // corridas seguidas sin poder leer phoenixd/la base antes de avisar
+const DECLARED_FILE = E.DECLARED_FILE || '/opt/fondo/ledger/declarados.txt';   // salidas que phoenixd hizo y no registro (las declara el operador)
+const BALANCE_TRIP_SATS = Math.max(100, parseInt(E.BALANCE_TRIP_SATS) || 2000);  // faltante que frena (si dura BALANCE_RUNS corridas)
+const BALANCE_RUNS = 3;
+const BALANCE_WARN_MS = 30 * 60000;                      // un faltante chico que dura 30 min: aviso
+const BALANCE_REBASE_MS = 24 * 3600000;                  // sin cuadrar 24 h (sin faltante): aviso y se toma el saldo de ahora como base
+const LIQ_PAR_MS = 10 * 60000;                           // entrada que pago una compra de liquidez (igual que el libro)
 
 const log = (s) => console.log(new Date().toISOString() + ' ' + s);
 
@@ -104,6 +114,101 @@ async function readOutgoing(pw, fromMs) {
   throw new Error('demasiados pagos salientes para revisar en una pasada');
 }
 
+async function readIncoming(pw, fromMs) {
+  const all = [];
+  for (let offset = 0; offset < 2000; offset += 100) {
+    const r = await phx(pw, '/payments/incoming?limit=100&offset=' + offset + '&from=' + Math.max(0, Math.floor(fromMs)));
+    if (r.status !== 200 || !Array.isArray(r.json)) throw new Error('lista de pagos entrantes ilegible (HTTP ' + r.status + ')');
+    for (const p of r.json) if (!p || typeof p !== 'object') throw new Error('lista de pagos entrantes con forma inesperada');
+    all.push(...r.json);
+    if (r.json.length < 100) return all;
+  }
+  throw new Error('demasiados pagos entrantes para revisar en una pasada');
+}
+
+// ---------- saldo (v1.2) ----------
+// Efectos de los pagos sobre el saldo: { key -> { sats (con signo), settled } }. Una salida en curso cuenta (el saldo puede bajar ya) pero
+// no esta "asentada". Una compra de liquidez que se cobro de una entrada (la entrada ya viene neta) no resta otra vez.
+function declaredOut() {
+  const m = new Map();
+  try {
+    for (const line of fs.readFileSync(DECLARED_FILE, 'utf8').split('\n')) {
+      const p = line.trim().split(/\s+/);
+      if (/^[0-9a-f]{64}$/i.test(p[0] || '') && /^\d{1,15}$/.test(p[2] || '')) m.set(p[0].toLowerCase(), parseInt(p[2], 10));
+    }
+  } catch (e) {}
+  return m;
+}
+function effects(incoming, outgoing, declared) {
+  const fx = new Map();
+  const ins = [];
+  for (const p of incoming) {
+    if (p.isPaid !== true || !Number.isSafeInteger(p.receivedSat) || p.receivedSat < 0) continue;
+    const t = Number.isFinite(p.completedAt) ? p.completedAt : p.createdAt;
+    ins.push({ t, fees: Number.isSafeInteger(p.fees) ? p.fees : 0 });
+    fx.set('in:' + (p.paymentHash || p.paymentId || t), { sats: p.receivedSat, settled: true });
+  }
+  const used = new Set(), txs = new Set();
+  for (const p of outgoing) {
+    if (typeof p.txId === 'string') txs.add(p.txId.toLowerCase());
+    const moved = p.isPaid === true || (p.isPaid !== true && !p.completedAt);
+    if (!moved) continue;
+    const sent = Number.isSafeInteger(p.sent) && p.sent > 0 ? p.sent : 0;
+    if (p.subType === 'auto_liquidity') {
+      const t = Number.isFinite(p.completedAt) ? p.completedAt : p.createdAt;
+      const i = ins.findIndex((x, j) => !used.has(j) && x.fees === sent * 1000 && Math.abs(x.t - t) <= LIQ_PAR_MS);
+      if (i >= 0) { used.add(i); continue; }
+    }
+    fx.set('out:' + (p.paymentHash || p.txId || p.paymentId || '?') + ':' + (p.subType || ''), { sats: -sent, settled: p.isPaid === true });
+  }
+  for (const [tx, total] of declared) if (!txs.has(tx)) fx.set('dec:' + tx, { sats: -total, settled: true });
+  return fx;
+}
+function setBase(st, bal, fx, now) {
+  st.saldo = { bal, t: now, keys: [...fx].filter(([, v]) => v.settled).map(([k]) => k), malDesde: null, malRuns: 0, avisadoChico: false };
+}
+// devuelve el motivo del freno, o null
+async function checkBalance(st, pw, outgoing, now) {
+  const b = await phx(pw, '/getbalance');
+  if (b.status !== 200 || !b.json || !Number.isSafeInteger(b.json.balanceSat) || !Number.isSafeInteger(b.json.feeCreditSat)) throw new Error('getbalance ilegible (HTTP ' + b.status + ')');
+  const bal = b.json.balanceSat + b.json.feeCreditSat;
+  const incoming = await readIncoming(pw, now - WATCH_HOURS * 3600000);
+  const fx = effects(incoming, outgoing, declaredOut());
+  const pending = [...fx.values()].some((v) => !v.settled);
+  if (!st.saldo || typeof st.saldo.bal !== 'number') {
+    if (pending) { log('saldo: hay pagos en curso; la base se toma en otra corrida'); return null; }
+    setBase(st, bal, fx, now); log('saldo: base ' + bal + ' sats'); return null;
+  }
+  const base = new Set(st.saldo.keys);
+  let expected = st.saldo.bal, nuevos = 0;
+  for (const [k, v] of fx) if (!base.has(k)) { expected += v.sats; nuevos++; }
+  const gap = bal - expected;                          // negativo: falta dinero que ningun pago explica
+  const tol = 10 + 2 * nuevos;
+  log('saldo: ' + bal + ' sats; esperado ' + expected + ' (base ' + st.saldo.bal + ' + ' + nuevos + ' pagos nuevos); diferencia ' + gap);
+  if (Math.abs(gap) <= tol) {
+    if (!pending) setBase(st, bal, fx, now); else { st.saldo.malDesde = null; st.saldo.malRuns = 0; }
+    return null;
+  }
+  if (gap > 0) {                                       // sobra dinero: no es peligroso; si dura 24 h se avisa y se toma una base nueva
+    st.saldo.malRuns = 0;
+    if (now - st.saldo.t > BALANCE_REBASE_MS && !pending) {
+      await notify('media', 'Saldo: sobran sats', 'Desde hace 24 h el saldo del nodo (' + bal + ') es ' + gap + ' sats MAYOR de lo que explican los pagos. No es peligroso, pero algo no se registra. Se toma el saldo de ahora como base.');
+      setBase(st, bal, fx, now);
+    }
+    return null;
+  }
+  st.saldo.malRuns = (st.saldo.malRuns || 0) + 1;
+  st.saldo.malDesde = st.saldo.malDesde || now;
+  if (-gap >= BALANCE_TRIP_SATS && st.saldo.malRuns >= BALANCE_RUNS) {
+    return 'el saldo del nodo (' + bal + ' sats) es ' + (-gap) + ' sats MENOR de lo que explican los pagos que phoenixd lista (esperado ' + expected + '): salio dinero sin registro. Si fue un pago real que phoenixd no registro, declaralo en ' + DECLARED_FILE;
+  }
+  if (now - st.saldo.malDesde >= BALANCE_WARN_MS && !st.saldo.avisadoChico) {
+    st.saldo.avisadoChico = true;
+    await notify('media', 'Saldo: faltan sats', 'Desde hace 30 min el saldo del nodo (' + bal + ') es ' + (-gap) + ' sats menor de lo que explican los pagos (por debajo del freno de ' + BALANCE_TRIP_SATS + ').');
+  }
+  return null;
+}
+
 // ---------- listas de permitidos y ventana de mantenimiento ----------
 function readAllow() {
   const hashes = new Set(), txids = new Set();
@@ -157,7 +262,7 @@ async function main() {
   const findings = { trips: [], stopPhoenix: false };
 
   if (st.ackedUntil === undefined) { st.ackedUntil = now; log('primera ejecucion: se vigila lo que ocurra desde ahora'); }
-  if (st.tripped && !fs.existsSync(HALT_FILE)) { st.tripped = false; st.ackedUntil = now; await notify('media', 'Vigilante: HALT retirado', 'Se da por enterado: se vigila desde este momento'); }
+  if (st.tripped && !fs.existsSync(HALT_FILE)) { st.tripped = false; st.ackedUntil = now; delete st.saldo; await notify('media', 'Vigilante: HALT retirado', 'Se da por enterado: se vigila desde este momento'); }
 
   // credencial limitada (nunca la completa)
   let pw = null;
@@ -239,6 +344,18 @@ async function main() {
     st.winUsed = winUsed; st.winUntil = win ? win.until : null; st.seen = [...seen].slice(-200);
     if (MAX_OUTFLOW_24H > 0 && total24 > MAX_OUTFLOW_24H) findings.trips.push('salidas de ' + total24 + ' sats en 24 h superan el tope de ' + MAX_OUTFLOW_24H);
     log('revisadas ' + outgoing.length + ' entradas del registro; salidas 24 h: ' + total24 + ' sats; sin explicar: ' + unexplained);
+  }
+
+  // --- saldo (v1.2): solo si no hay ya un freno en marcha ---
+  if (outgoing && !st.tripped && !findings.trips.length) {
+    try {
+      const why = await checkBalance(st, pw, outgoing, now);
+      if (why) { findings.trips.push(why); findings.stopPhoenix = true; }
+    } catch (e) {
+      ok = false;
+      log('saldo: ' + e.message);
+      await alertOnce(st, 'saldo-ilegible', 'media', 'Vigilante no puede comprobar el saldo', e.message);
+    }
   }
 
   if (findings.trips.length) { await trip(st, findings.trips, findings.stopPhoenix); saveState(st); process.exit(0); }
