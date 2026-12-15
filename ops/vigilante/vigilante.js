@@ -1,10 +1,13 @@
 #!/usr/bin/env node
 'use strict';
-// vigilante.js (v1.2) - vigilante INDEPENDIENTE del backend del Baul. Corre cada minuto (systemd timer) como proceso aparte.
+// vigilante.js (v1.3) - vigilante INDEPENDIENTE del backend del Baul. Corre cada minuto (systemd timer) como proceso aparte.
 // v1.1: el titulo del aviso va en ASCII plano (ntfy solo decodifica RFC 2047, no %20: con encodeURIComponent se veria "FRENO%20DEL%20BAUL").
 // v1.2: comprueba tambien el SALDO del nodo. Si baja mas de lo que explican los pagos que phoenixd lista (y las salidas declaradas en el
 //       libro), durante 3 corridas seguidas y por al menos BALANCE_TRIP_SATS -> FRENO. El 9-dic-2026 phoenixd hizo un pago on-chain
 //       que nunca registro: el saldo bajo 36644 sats y el vigilante no lo vio, porque solo miraba la lista de pagos.
+// v1.3: con el canal desconectado de ACINQ phoenixd informa saldo 0 (el 15-dic-2026 eso hizo saltar un freno falso). Ahora, si algun
+//       canal no esta en estado Normal, no se compara el saldo; si dura CANAL_AVISO_MS se avisa (sin frenar). El dinero de un canal
+//       desconectado no se mueve; un cierre de canal se ve en la cadena y en el estado del canal (Closing/Closed), que tambien se avisa.
 //
 // Que vigila (todo contra el registro PROPIO de phoenixd, que el backend no puede falsear, y la base del backend en SOLO LECTURA):
 //   1. Toda salida de dinero de phoenixd (pagada o en curso) debe estar explicada: ser un reclamo registrado en la base, estar en la lista de
@@ -41,6 +44,7 @@ const BALANCE_TRIP_SATS = Math.max(100, parseInt(E.BALANCE_TRIP_SATS) || 2000); 
 const BALANCE_RUNS = 3;
 const BALANCE_WARN_MS = 30 * 60000;                      // un faltante chico que dura 30 min: aviso
 const BALANCE_REBASE_MS = 24 * 3600000;                  // sin cuadrar 24 h (sin faltante): aviso y se toma el saldo de ahora como base
+const CANAL_AVISO_MS = 30 * 60000;                       // canal fuera de Normal tanto tiempo: aviso
 const LIQ_PAR_MS = 10 * 60000;                           // entrada que pago una compra de liquidez (igual que el libro)
 
 const log = (s) => console.log(new Date().toISOString() + ' ' + s);
@@ -172,6 +176,18 @@ async function checkBalance(st, pw, outgoing, now) {
   const b = await phx(pw, '/getbalance');
   if (b.status !== 200 || !b.json || !Number.isSafeInteger(b.json.balanceSat) || !Number.isSafeInteger(b.json.feeCreditSat)) throw new Error('getbalance ilegible (HTTP ' + b.status + ')');
   const bal = b.json.balanceSat + b.json.feeCreditSat;
+  // v1.3: estado de los canales (se lee DESPUES del saldo: si el canal cae en medio, se descarta esta corrida)
+  const ch = await phx(pw, '/listchannels');
+  if (ch.status !== 200 || !Array.isArray(ch.json)) throw new Error('listchannels ilegible (HTTP ' + ch.status + ')');
+  const raros = ch.json.map((c) => String((c && c.type) || '?').split('.').pop()).filter((t) => t !== 'Normal');
+  if (raros.length) {
+    st.canalMalDesde = st.canalMalDesde || now;
+    const min = Math.round((now - st.canalMalDesde) / 60000);
+    log('saldo: no se compara: canal en estado ' + raros.join(', ') + ' desde hace ' + min + ' min (saldo informado ' + bal + ')');
+    if (now - st.canalMalDesde >= CANAL_AVISO_MS) await alertOnce(st, 'canal', 'media', 'Canal del Baul fuera de servicio', 'El canal con ACINQ esta en estado ' + raros.join(', ') + ' desde hace ' + min + ' min. El Baul no puede pagar ni cobrar; el dinero del canal no se mueve por estar desconectado. Si dice Closing o Closed, el canal se esta cerrando: mira phoenix.log.');
+    return null;
+  }
+  if (st.canalMalDesde) { log('saldo: el canal volvio a Normal tras ' + Math.round((now - st.canalMalDesde) / 60000) + ' min'); st.canalMalDesde = null; }
   const incoming = await readIncoming(pw, now - WATCH_HOURS * 3600000);
   const fx = effects(incoming, outgoing, declaredOut());
   const pending = [...fx.values()].some((v) => !v.settled);
